@@ -1,0 +1,8 @@
+# Observes only the demo workloads (shows the namespace filter).
+apiVersion: observability.aranya.tech/v1alpha1
+kind: ClusterView
+metadata:
+  name: demo
+spec:
+  namespaces: ["demo"]
+  refreshInterval: 30s

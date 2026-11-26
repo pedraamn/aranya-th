@@ -1,0 +1,94 @@
+# Optional demo workloads that exercise every state the UI visualizes:
+# healthy replicas, chatty logs, a crash loop (restarts + Warning events),
+# a completed Job (Succeeded) and an unschedulable pod (Pending, no node).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  replicas: 4
+  selector: { matchLabels: { app: web } }
+  template:
+    metadata: { labels: { app: web } }
+    spec:
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 64Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logger
+  namespace: demo
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: logger } }
+  template:
+    metadata: { labels: { app: logger } }
+    spec:
+      containers:
+        - name: logger
+          image: busybox:1.37
+          command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"$(date -Iseconds) tick=$i host=$(hostname) level=info msg=heartbeat\"; sleep 2; done"]
+          resources:
+            requests: { cpu: 10m, memory: 8Mi }
+            limits: { memory: 16Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crashy
+  namespace: demo
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: crashy } }
+  template:
+    metadata: { labels: { app: crashy } }
+    spec:
+      containers:
+        - name: crashy
+          image: busybox:1.37
+          command: ["sh", "-c", "echo 'starting up...'; sleep 5; echo 'fatal: could not connect to database' >&2; exit 1"]
+          resources:
+            requests: { cpu: 10m, memory: 8Mi }
+            limits: { memory: 16Mi }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  namespace: demo
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: busybox:1.37
+          command: ["sh", "-c", "echo 'running migrations'; sleep 3; echo 'done'"]
+          resources:
+            requests: { cpu: 10m, memory: 8Mi }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: too-big
+  namespace: demo
+  labels: { app: too-big }
+spec:
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.10
+      resources:
+        requests: { cpu: "64", memory: 512Gi }

@@ -1,0 +1,7 @@
+# Observes every namespace.
+apiVersion: observability.aranya.tech/v1alpha1
+kind: ClusterView
+metadata:
+  name: cluster
+spec:
+  refreshInterval: 15s

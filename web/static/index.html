@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClusterView</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 2 3 6.5v11L12 22l9-4.5v-11L12 2Zm0 2.2 6.8 3.4L12 11 5.2 7.6 12 4.2ZM5 9.3l6 3v7.4l-6-3V9.3Zm8 10.4v-7.4l6-3v7.4l-6 3Z"/></svg>
+      <span>ClusterView</span>
+    </div>
+    <label class="viewpick">
+      <span>View</span>
+      <select id="view-select" aria-label="ClusterView"></select>
+    </label>
+    <span id="view-scope" class="muted small"></span>
+    <div class="spacer"></div>
+    <input id="search" type="search" placeholder="Filter pods (name or namespace)…" aria-label="Filter pods">
+    <span id="live" class="live off" title="Live updates"><i></i><span>Connecting</span></span>
+  </header>
+
+  <main>
+    <div id="error" class="banner hidden" role="alert"></div>
+
+    <section id="summary" class="summary" aria-label="Cluster summary"></section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Pod distribution across nodes</h2>
+        <div id="legend" class="legend"></div>
+      </div>
+      <div id="nodes" class="node-grid"></div>
+    </section>
+
+    <section id="crd-panel" class="panel">
+      <div class="panel-head">
+        <h2>ClusterView status <span class="muted small">(written by the reconciler)</span></h2>
+      </div>
+      <div id="crd-status"></div>
+    </section>
+  </main>
+
+  <aside id="drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <button id="drawer-back" class="icon-btn hidden" title="Back to node" aria-label="Back">&larr;</button>
+      <div class="drawer-title">
+        <div id="drawer-kind" class="muted small"></div>
+        <h3 id="drawer-name"></h3>
+      </div>
+      <button id="drawer-close" class="icon-btn" title="Close (Esc)" aria-label="Close">&times;</button>
+    </div>
+    <nav id="drawer-tabs" class="tabs"></nav>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+  <div id="scrim" class="scrim hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

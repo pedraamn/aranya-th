@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clusterview-operator
+  namespace: clusterview-system
+  labels:
+    app.kubernetes.io/name: clusterview-operator
+spec:
+  # Two replicas: leader election ensures only one reconciles, while both
+  # serve the UI/API from their own informer cache behind the Service.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: clusterview-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: clusterview-operator
+    spec:
+      serviceAccountName: clusterview-operator
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: clusterview-operator
+      containers:
+        - name: manager
+          image: clusterview-operator:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - --leader-elect=true
+            - --ui-bind-address=:8090
+            - --health-probe-bind-address=:8081
+            - --metrics-bind-address=:8080
+          ports:
+            - { name: ui, containerPort: 8090 }
+            - { name: probes, containerPort: 8081 }
+            - { name: metrics, containerPort: 8080 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: probes }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: { path: /readyz, port: probes }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

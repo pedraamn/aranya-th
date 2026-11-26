@@ -1,0 +1,7 @@
+bin/
+cover.out
+*.yaml.local
+.git/
+config/
+hack/
+*.md

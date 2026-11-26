@@ -1,0 +1,16 @@
+# Namespaced: leader election only touches a single Lease (and emits
+# "became leader" Events) in the operator's own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: clusterview-leader-election
+  namespace: clusterview-system
+  labels:
+    app.kubernetes.io/name: clusterview-operator
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]

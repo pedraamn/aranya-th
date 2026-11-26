@@ -1,0 +1,17 @@
+# Public entry point for the UI. On DigitalOcean this provisions a cloud
+# Load Balancer; elsewhere use `kubectl port-forward` (see README).
+apiVersion: v1
+kind: Service
+metadata:
+  name: clusterview-ui
+  namespace: clusterview-system
+  labels:
+    app.kubernetes.io/name: clusterview-operator
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: clusterview-operator
+  ports:
+    - name: http
+      port: 80
+      targetPort: ui

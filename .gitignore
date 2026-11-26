@@ -1,0 +1,14 @@
+# Build output and tool binaries (controller-gen, setup-envtest, envtest assets)
+bin/
+cover.out
+
+# Never commit credentials
+*kubeconfig*
+*.kubeconfig
+.env
+.env.*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

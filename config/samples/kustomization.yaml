@@ -1,0 +1,3 @@
+resources:
+  - clusterview_cluster.yaml
+  - clusterview_demo.yaml

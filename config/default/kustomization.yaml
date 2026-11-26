@@ -1,0 +1,10 @@
+# Everything except ClusterView instances (those need the CRD to be
+# Established first; `make deploy` applies config/samples afterwards).
+resources:
+  - ../crd
+  - ../rbac
+  - ../manager
+images:
+  - name: clusterview-operator
+    newName: docker.io/pedraamy/clusterview-operator
+    newTag: v0.1.0
