@@ -4,22 +4,19 @@ package controller
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -27,134 +24,92 @@ import (
 	"github.com/pedraamn/aranya-th/internal/clusterstate"
 )
 
-// ClusterViewReconciler aggregates Nodes and Pods into ClusterView status.
-//
-// It is level-triggered: every reconcile recomputes the full summary from the
-// informer cache rather than applying deltas, so a missed or coalesced event
-// can never leave the status permanently wrong.
+// ClusterViewReconciler writes an aggregated Node/Pod summary into each
+// ClusterView's status.
 type ClusterViewReconciler struct {
 	client.Client
-	// Now is injectable for tests; defaults to time.Now.
-	Now func() time.Time
+	Now func() time.Time // injectable clock for tests
 }
 
-// RBAC is deliberately minimal: every read goes through the informer cache,
-// which only needs list+watch (no direct "get"), and status is only ever
-// written with Update.
-//
+// All reads come from the informer cache, which only needs list+watch.
 // +kubebuilder:rbac:groups=observability.aranya.tech,resources=clusterviews,verbs=list;watch
 // +kubebuilder:rbac:groups=observability.aranya.tech,resources=clusterviews/status,verbs=update
-// +kubebuilder:rbac:groups="",resources=nodes,verbs=list;watch
-// +kubebuilder:rbac:groups="",resources=pods,verbs=list;watch
+// +kubebuilder:rbac:groups="",resources=nodes;pods,verbs=list;watch
 
-// Reconcile recomputes the summary for one ClusterView and writes it to
-// status if (and only if) it changed, rate-limited to one write per
-// spec.refreshInterval.
+// Reconcile is level-triggered: it recomputes the whole summary from the
+// cache every time, so a missed or duplicated event can't leave it wrong.
 func (r *ClusterViewReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
+	// 1. Load the ClusterView (gone = nothing to do; we own nothing external,
+	//    so no finalizer is needed).
 	var cv cvv1.ClusterView
 	if err := r.Get(ctx, req.NamespacedName, &cv); err != nil {
-		// Deleted: nothing to clean up (we own no external resources, so no
-		// finalizer is needed).
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	interval := cv.RefreshIntervalOrDefault()
-	now := r.now()
+	now := time.Now()
+	if r.Now != nil {
+		now = r.Now()
+	}
 
+	// 2. Read current state from the cache.
 	var nodes corev1.NodeList
+	var pods corev1.PodList
 	if err := r.List(ctx, &nodes); err != nil {
 		return ctrl.Result{}, fmt.Errorf("listing nodes: %w", err)
 	}
-	pods, err := r.listPods(ctx, &cv)
-	if err != nil {
-		return ctrl.Result{}, err
+	if err := r.List(ctx, &pods); err != nil {
+		return ctrl.Result{}, fmt.Errorf("listing pods: %w", err)
 	}
 
-	snap := clusterstate.Build(nodes.Items, pods, cv.WatchesNamespace, now)
-	desired := StatusFromSnapshot(snap, cv.Status.Conditions, cv.Generation, now)
+	// 3. Compute the desired status.
+	snap := clusterstate.Build(nodes.Items, pods.Items, cv.WatchesNamespace, now)
+	desired := buildStatus(snap, cv.Status.Conditions, cv.Generation, now)
 
-	if statusEqual(cv.Status, desired) {
-		// Nothing changed; just make sure we come back for a periodic resync.
+	// 4. Nothing changed: don't write, just resync later.
+	if sameStatus(cv.Status, desired) {
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 
-	// Throttle: if we wrote recently and only observed state (not the spec)
-	// changed, defer the write. Events arriving in the meantime are coalesced
-	// by the workqueue into this single delayed request.
+	// 5. Throttle: at most one write per refreshInterval (spec changes skip
+	//    this). Events arriving meanwhile collapse into this one request.
 	if last := cv.Status.LastUpdated; last != nil && cv.Status.ObservedGeneration == cv.Generation {
 		if wait := interval - now.Sub(last.Time); wait > 0 {
-			log.V(1).Info("status changed, throttling write", "after", wait)
 			return ctrl.Result{RequeueAfter: wait}, nil
 		}
 	}
 
-	// A full Update (rather than a merge patch) guarantees every counter is
-	// present even when it is zero, and resourceVersion gives us optimistic
-	// locking against a stale cache.
+	// 6. Write via the status subresource. Update (not patch) always sends
+	//    every counter, and resourceVersion protects against stale writes.
 	desired.LastUpdated = &metav1.Time{Time: now}
 	cv.Status = desired
 	if err := r.Status().Update(ctx, &cv); err != nil {
-		switch {
-		case apierrors.IsNotFound(err):
-			return ctrl.Result{}, nil
-		case apierrors.IsConflict(err):
-			// Our cached copy was stale; the watch event for the newer
-			// version is already on its way, but requeue to be safe.
-			log.V(1).Info("status update conflict, requeueing")
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil // stale cache; retry
 		}
-		return ctrl.Result{}, fmt.Errorf("updating status: %w", err)
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	log.V(1).Info("status updated", "nodes", desired.NodeCount, "pods", desired.PodCount)
 	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
-func (r *ClusterViewReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now()
-	}
-	return time.Now()
-}
-
-// listPods lists in-scope pods from the cache. A single-namespace view uses a
-// namespaced list (served from the cache's namespace index); otherwise we
-// list everything and let the snapshot filter.
-func (r *ClusterViewReconciler) listPods(ctx context.Context, cv *cvv1.ClusterView) ([]corev1.Pod, error) {
-	var opts []client.ListOption
-	if len(cv.Spec.Namespaces) == 1 {
-		opts = append(opts, client.InNamespace(cv.Spec.Namespaces[0]))
-	}
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, opts...); err != nil {
-		return nil, fmt.Errorf("listing pods: %w", err)
-	}
-	return pods.Items, nil
-}
-
-// StatusFromSnapshot converts a snapshot into ClusterView status. Existing
-// conditions are passed in so unchanged conditions keep their
-// lastTransitionTime.
-func StatusFromSnapshot(snap clusterstate.Snapshot, existing []metav1.Condition, generation int64, now time.Time) cvv1.ClusterViewStatus {
+// buildStatus converts a snapshot into ClusterView status. Existing
+// conditions are passed in so unchanged ones keep their lastTransitionTime.
+func buildStatus(s clusterstate.Snapshot, conditions []metav1.Condition, generation int64, now time.Time) cvv1.ClusterViewStatus {
 	st := cvv1.ClusterViewStatus{
 		ObservedGeneration: generation,
-		NodeCount:          int32(snap.Summary.Nodes),
-		ReadyNodes:         int32(snap.Summary.ReadyNodes),
-		NotReadyNodes:      int32(snap.Summary.NotReadyNodes),
-		PodCount:           int32(snap.Summary.Pods),
-		UnscheduledPods:    int32(snap.Summary.Unscheduled),
-		PodPhases:          toInt32Map(snap.Summary.PodPhases),
-		TotalRestarts:      int32(snap.Summary.Restarts),
-		Conditions:         append([]metav1.Condition(nil), existing...),
+		NodeCount:          int32(s.Summary.Nodes),
+		ReadyNodes:         int32(s.Summary.ReadyNodes),
+		NotReadyNodes:      int32(s.Summary.NotReadyNodes),
+		PodCount:           int32(s.Summary.Pods),
+		UnscheduledPods:    int32(s.Summary.Unscheduled),
+		TotalRestarts:      int32(s.Summary.Restarts),
+		PodPhases:          int32Map(s.Summary.PodPhases),
+		Conditions:         append([]metav1.Condition(nil), conditions...),
 	}
 	var notReady []string
-	for _, n := range snap.Nodes {
+	for _, n := range s.Nodes {
 		st.Nodes = append(st.Nodes, cvv1.NodeSummary{
-			Name:          n.Name,
-			Ready:         n.Ready,
-			Unschedulable: n.Unschedulable,
-			Pods:          int32(len(n.Pods)),
-			PodPhases:     toInt32Map(n.PodPhases),
+			Name: n.Name, Ready: n.Ready, Unschedulable: n.Unschedulable,
+			Pods: int32(len(n.Pods)), PodPhases: int32Map(n.PodPhases),
 		})
 		if !n.Ready {
 			notReady = append(notReady, n.Name)
@@ -162,26 +117,16 @@ func StatusFromSnapshot(snap clusterstate.Snapshot, existing []metav1.Condition,
 	}
 
 	meta.SetStatusCondition(&st.Conditions, metav1.Condition{
-		Type:               cvv1.ConditionReady,
-		Status:             metav1.ConditionTrue,
-		Reason:             "Aggregated",
-		Message:            "Status reflects the current cluster state",
-		ObservedGeneration: generation,
+		Type: cvv1.ConditionReady, Status: metav1.ConditionTrue, Reason: "Aggregated",
+		Message: "Status reflects the current cluster state", ObservedGeneration: generation,
 		LastTransitionTime: metav1.NewTime(now),
 	})
 	healthy := metav1.Condition{
-		Type:               cvv1.ConditionNodesHealthy,
-		Status:             metav1.ConditionTrue,
-		Reason:             "AllNodesReady",
-		Message:            fmt.Sprintf("%d/%d nodes ready", st.ReadyNodes, st.NodeCount),
-		ObservedGeneration: generation,
+		Type: cvv1.ConditionNodesHealthy, Status: metav1.ConditionTrue, Reason: "AllNodesReady",
+		Message: fmt.Sprintf("%d/%d nodes ready", st.ReadyNodes, st.NodeCount), ObservedGeneration: generation,
 		LastTransitionTime: metav1.NewTime(now),
 	}
-	switch {
-	case st.NodeCount == 0:
-		healthy.Status, healthy.Reason, healthy.Message = metav1.ConditionUnknown, "NoNodes", "No nodes observed"
-	case len(notReady) > 0:
-		sort.Strings(notReady)
+	if len(notReady) > 0 {
 		healthy.Status, healthy.Reason = metav1.ConditionFalse, "NodesNotReady"
 		healthy.Message = "Not ready: " + strings.Join(notReady, ", ")
 	}
@@ -189,7 +134,12 @@ func StatusFromSnapshot(snap clusterstate.Snapshot, existing []metav1.Condition,
 	return st
 }
 
-func toInt32Map(m map[string]int) map[string]int32 {
+func sameStatus(a, b cvv1.ClusterViewStatus) bool {
+	a.LastUpdated, b.LastUpdated = nil, nil
+	return equality.Semantic.DeepEqual(a, b)
+}
+
+func int32Map(m map[string]int) map[string]int32 {
 	if len(m) == 0 {
 		return nil
 	}
@@ -200,104 +150,62 @@ func toInt32Map(m map[string]int) map[string]int32 {
 	return out
 }
 
-// statusEqual compares two statuses ignoring LastUpdated.
-func statusEqual(a, b cvv1.ClusterViewStatus) bool {
-	a.LastUpdated, b.LastUpdated = nil, nil
-	return apiequality.Semantic.DeepEqual(a, b)
-}
-
-// SetupWithManager wires the controller's watches.
-//
-// ClusterView changes trigger a reconcile of that object (generation changes
-// only: our own status writes must not loop back). Node and Pod events fan out
-// to every ClusterView that could be affected; predicates drop the noisy
-// updates (e.g. heartbeat-only node status changes) that cannot alter the
-// summary.
+// SetupWithManager declares what triggers a reconcile:
+//   - ClusterView: spec changes only (our own status writes are ignored)
+//   - Node: create/delete, Ready flips, cordon/uncordon      → every ClusterView
+//   - Pod:  create/delete, phase/node/restart-count changes  → ClusterViews covering its namespace
 func (r *ClusterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cvv1.ClusterView{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Watches(&corev1.Node{},
-			handler.EnqueueRequestsFromMapFunc(r.viewsForNode),
-			builder.WithPredicates(nodeSummaryChanged())).
-		Watches(&corev1.Pod{},
-			handler.EnqueueRequestsFromMapFunc(r.viewsForPod),
-			builder.WithPredicates(podSummaryChanged())).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.affectedViews),
+			builder.WithPredicates(onUpdateIf(nodeChanged))).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.affectedViews),
+			builder.WithPredicates(onUpdateIf(podChanged))).
 		Named("clusterview").
 		Complete(r)
 }
 
-func (r *ClusterViewReconciler) viewsForNode(ctx context.Context, _ client.Object) []reconcile.Request {
-	return r.matchingViews(ctx, func(*cvv1.ClusterView) bool { return true })
-}
-
-func (r *ClusterViewReconciler) viewsForPod(ctx context.Context, obj client.Object) []reconcile.Request {
-	ns := obj.GetNamespace()
-	return r.matchingViews(ctx, func(cv *cvv1.ClusterView) bool { return cv.WatchesNamespace(ns) })
-}
-
-func (r *ClusterViewReconciler) matchingViews(ctx context.Context, match func(*cvv1.ClusterView) bool) []reconcile.Request {
+// affectedViews maps a Node or Pod event to the ClusterViews to reconcile.
+// Nodes (no namespace) affect every view; pods only views covering their namespace.
+func (r *ClusterViewReconciler) affectedViews(ctx context.Context, obj client.Object) []reconcile.Request {
 	var views cvv1.ClusterViewList
 	if err := r.List(ctx, &views); err != nil {
-		logf.FromContext(ctx).Error(err, "listing ClusterViews for event fan-out")
+		ctrl.LoggerFrom(ctx).Error(err, "listing ClusterViews")
 		return nil
 	}
-	reqs := make([]reconcile.Request, 0, len(views.Items))
-	for i := range views.Items {
-		if match(&views.Items[i]) {
-			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: views.Items[i].Name}})
+	var reqs []reconcile.Request
+	for _, v := range views.Items {
+		if obj.GetNamespace() == "" || v.WatchesNamespace(obj.GetNamespace()) {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&v)})
 		}
 	}
 	return reqs
 }
 
-// nodeSummaryChanged passes create/delete and updates that change a field the
-// summary depends on (Ready condition or cordon state).
-func nodeSummaryChanged() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			o, ok1 := e.ObjectOld.(*corev1.Node)
-			n, ok2 := e.ObjectNew.(*corev1.Node)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return nodeReady(o) != nodeReady(n) || o.Spec.Unschedulable != n.Spec.Unschedulable
-		},
-	}
+// onUpdateIf passes all creates/deletes, and updates only when changed() says
+// a field the summary depends on changed.
+func onUpdateIf[T client.Object](changed func(old, new T) bool) predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		o, ok1 := e.ObjectOld.(T)
+		n, ok2 := e.ObjectNew.(T)
+		return !ok1 || !ok2 || changed(o, n)
+	}}
 }
 
-func nodeReady(n *corev1.Node) bool {
+func nodeChanged(o, n *corev1.Node) bool {
+	return isReady(o) != isReady(n) || o.Spec.Unschedulable != n.Spec.Unschedulable
+}
+
+func podChanged(o, n *corev1.Pod) bool {
+	return o.Status.Phase != n.Status.Phase || o.Spec.NodeName != n.Spec.NodeName ||
+		clusterstate.Restarts(o) != clusterstate.Restarts(n)
+}
+
+func isReady(n *corev1.Node) bool {
 	for _, c := range n.Status.Conditions {
 		if c.Type == corev1.NodeReady {
 			return c.Status == corev1.ConditionTrue
 		}
 	}
 	return false
-}
-
-// podSummaryChanged passes create/delete and updates that change the pod's
-// phase, node binding or restart count.
-func podSummaryChanged() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			o, ok1 := e.ObjectOld.(*corev1.Pod)
-			n, ok2 := e.ObjectNew.(*corev1.Pod)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return o.Status.Phase != n.Status.Phase ||
-				o.Spec.NodeName != n.Spec.NodeName ||
-				restarts(o) != restarts(n)
-		},
-	}
-}
-
-func restarts(p *corev1.Pod) int32 {
-	var total int32
-	for _, cs := range p.Status.InitContainerStatuses {
-		total += cs.RestartCount
-	}
-	for _, cs := range p.Status.ContainerStatuses {
-		total += cs.RestartCount
-	}
-	return total
 }

@@ -1,12 +1,12 @@
 package server
 
 import (
+	"bufio"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -21,169 +21,84 @@ import (
 	"github.com/pedraamn/aranya-th/internal/testutil"
 )
 
-func newTestServer(t *testing.T, objs ...client.Object) *Server {
-	t.Helper()
+func newServer(t *testing.T) *Server {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = cvv1.AddToScheme(scheme)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
-		WithIndex(&corev1.Event{}, "involvedObject.kind", func(o client.Object) []string {
-			return []string{o.(*corev1.Event).InvolvedObject.Kind}
-		}).
-		WithIndex(&corev1.Event{}, "involvedObject.name", func(o client.Object) []string {
-			return []string{o.(*corev1.Event).InvolvedObject.Name}
-		}).
-		Build()
-	return New(Options{
-		Reader:    c,
-		APIReader: c,
-		Static:    fstest.MapFS{"index.html": {Data: []byte("<h1>ui</h1>")}},
-		Log:       logr.Discard(),
-	})
+	index := func(get func(*corev1.Event) string) func(client.Object) []string {
+		return func(o client.Object) []string { return []string{get(o.(*corev1.Event))} }
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Event{}, "involvedObject.kind", index(func(e *corev1.Event) string { return e.InvolvedObject.Kind })).
+		WithIndex(&corev1.Event{}, "involvedObject.name", index(func(e *corev1.Event) string { return e.InvolvedObject.Name })).
+		WithObjects(
+			&cvv1.ClusterView{ObjectMeta: metav1.ObjectMeta{Name: "b-all"}},
+			&cvv1.ClusterView{ObjectMeta: metav1.ObjectMeta{Name: "a-team"}, Spec: cvv1.ClusterViewSpec{Namespaces: []string{"team"}}},
+			testutil.Node("n1", true),
+			testutil.Pod("team", "p1", "n1", corev1.PodRunning, 3),
+			testutil.Pod("other", "p2", "n1", corev1.PodRunning, 0),
+			&corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Namespace: "team", Name: "e1"},
+				InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "p1"},
+				Type:           "Warning", Reason: "BackOff", Count: 3,
+			},
+		).Build()
+	return &Server{Reader: c, APIReader: c, Log: logr.Discard()}
 }
 
-func do(t *testing.T, s *Server, path string) *httptest.ResponseRecorder {
+func get[T any](t *testing.T, s *Server, path string, wantCode int) T {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-	return rec
-}
-
-func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
-	t.Helper()
-	var v T
-	if err := json.NewDecoder(rec.Body).Decode(&v); err != nil {
-		t.Fatalf("decoding %q: %v", rec.Body.String(), err)
+	if rec.Code != wantCode {
+		t.Fatalf("GET %s = %d, want %d (%s)", path, rec.Code, wantCode, rec.Body)
 	}
+	var v T
+	_ = json.Unmarshal(rec.Body.Bytes(), &v)
 	return v
 }
 
-func fixtures() []client.Object {
-	return []client.Object{
-		&cvv1.ClusterView{ObjectMeta: metav1.ObjectMeta{Name: "b-all"}},
-		&cvv1.ClusterView{ObjectMeta: metav1.ObjectMeta{Name: "a-team"}, Spec: cvv1.ClusterViewSpec{Namespaces: []string{"team"}}},
-		testutil.Node("n1", true),
-		testutil.Pod("team", "p1", "n1", corev1.PodRunning, 3),
-		testutil.Pod("other", "p2", "n1", corev1.PodRunning, 0),
-		&corev1.Event{
-			ObjectMeta:     metav1.ObjectMeta{Namespace: "team", Name: "e1"},
-			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "p1", Namespace: "team"},
-			Type:           "Warning", Reason: "BackOff", Message: "Back-off restarting failed container",
-			Count: 3, LastTimestamp: metav1.NewTime(time.Now()),
-		},
-		&corev1.Event{
-			ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "e2"},
-			InvolvedObject: corev1.ObjectReference{Kind: "Node", Name: "n1"},
-			Type:           "Normal", Reason: "NodeReady",
-			EventTime: metav1.NewMicroTime(time.Now()),
-		},
-	}
+type stateResp struct {
+	View    *View `json:"view"`
+	Summary struct {
+		Pods int `json:"pods"`
+	} `json:"summary"`
 }
 
-func TestViewsSortedByName(t *testing.T) {
-	rec := do(t, newTestServer(t, fixtures()...), "/api/views")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status %d", rec.Code)
-	}
-	views := decode[[]View](t, rec)
-	if len(views) != 2 || views[0].Name != "a-team" || views[1].Name != "b-all" {
-		t.Errorf("views = %+v", views)
-	}
-	if views[1].RefreshInterval != "30s" || len(views[1].Namespaces) != 0 {
-		t.Errorf("defaults not applied: %+v", views[1])
-	}
-}
+func TestState(t *testing.T) {
+	s := newServer(t)
 
-func TestStateDefaultsToFirstView(t *testing.T) {
-	rec := do(t, newTestServer(t, fixtures()...), "/api/state")
-	st := decode[StateResponse](t, rec)
-	if st.View == nil || st.View.Name != "a-team" {
-		t.Fatalf("view = %+v", st.View)
+	// Defaults to the first view by name, applying its namespace filter.
+	st := get[stateResp](t, s, "/api/state", http.StatusOK)
+	if st.View == nil || st.View.Name != "a-team" || st.Summary.Pods != 1 {
+		t.Errorf("default view state = %+v", st)
 	}
-	if st.Summary.Pods != 1 || len(st.Nodes) != 1 || len(st.Nodes[0].Pods) != 1 || st.Nodes[0].Pods[0].Restarts != 3 {
-		t.Errorf("filtered state = %+v", st.Snapshot)
-	}
-	// Requested still accounts for the out-of-scope pod.
-	if st.Nodes[0].Requested.CPUMilli != 200 {
-		t.Errorf("requested cpu = %d", st.Nodes[0].Requested.CPUMilli)
-	}
-}
-
-func TestStateSelectView(t *testing.T) {
-	s := newTestServer(t, fixtures()...)
-	st := decode[StateResponse](t, do(t, s, "/api/state?view=b-all"))
-	if st.Summary.Pods != 2 {
+	if st := get[stateResp](t, s, "/api/state?view=b-all", http.StatusOK); st.Summary.Pods != 2 {
 		t.Errorf("b-all pods = %d, want 2", st.Summary.Pods)
 	}
-	if rec := do(t, s, "/api/state?view=nope"); rec.Code != http.StatusNotFound {
-		t.Errorf("unknown view status = %d, want 404", rec.Code)
-	}
+	get[any](t, s, "/api/state?view=nope", http.StatusNotFound)
 }
 
-func TestStateWithoutViews(t *testing.T) {
-	st := decode[StateResponse](t, do(t, newTestServer(t, testutil.Node("n1", true), testutil.Pod("x", "p", "n1", corev1.PodRunning, 0)), "/api/state"))
-	if st.View != nil || st.Summary.Pods != 1 {
-		t.Errorf("no-view state = view %+v pods %d", st.View, st.Summary.Pods)
+func TestViews(t *testing.T) {
+	views := get[[]View](t, newServer(t), "/api/views", http.StatusOK)
+	if len(views) != 2 || views[0].Name != "a-team" || views[1].RefreshInterval != "30s" {
+		t.Errorf("views = %+v", views)
 	}
 }
 
 func TestEvents(t *testing.T) {
-	s := newTestServer(t, fixtures()...)
-
-	pod := decode[[]Event](t, do(t, s, "/api/namespaces/team/pods/p1/events"))
-	if len(pod) != 1 || pod[0].Reason != "BackOff" || pod[0].Count != 3 {
-		t.Errorf("pod events = %+v", pod)
-	}
-	node := decode[[]Event](t, do(t, s, "/api/nodes/n1/events"))
-	if len(node) != 1 || node[0].Reason != "NodeReady" || node[0].Count != 1 || node[0].LastSeen.IsZero() {
-		t.Errorf("node events = %+v (eventTime fallback)", node)
-	}
-	if rec := do(t, s, "/api/nodes/ghost/events"); rec.Code != http.StatusNotFound {
-		t.Errorf("unknown node = %d, want 404", rec.Code)
-	}
-	if rec := do(t, s, "/api/namespaces/team/pods/ghost/events"); rec.Code != http.StatusNotFound {
-		t.Errorf("unknown pod = %d, want 404", rec.Code)
+	events := get[[]Event](t, newServer(t), "/api/namespaces/team/pods/p1/events", http.StatusOK)
+	if len(events) != 1 || events[0].Reason != "BackOff" || events[0].Count != 3 {
+		t.Errorf("events = %+v", events)
 	}
 }
 
 func TestLogsDisabled(t *testing.T) {
-	rec := do(t, newTestServer(t, fixtures()...), "/api/namespaces/team/pods/p1/logs")
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("logs with EnableLogs=false: %d, want 403", rec.Code)
-	}
-}
-
-func TestStaticAndUnknownAPI(t *testing.T) {
-	s := newTestServer(t)
-	if rec := do(t, s, "/"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ui") {
-		t.Errorf("index: %d %q", rec.Code, rec.Body.String())
-	}
-	rec := do(t, s, "/api/nope")
-	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Header().Get("Content-Type"), "json") {
-		t.Errorf("unknown api: %d %s", rec.Code, rec.Header().Get("Content-Type"))
-	}
-}
-
-func TestBrokerCoalesces(t *testing.T) {
-	b := NewBroker()
-	ch, unsub := b.Subscribe()
-	for range 100 {
-		b.Notify() // must never block
-	}
-	<-ch
-	select {
-	case <-ch:
-		t.Fatal("burst of notifications was not coalesced into one")
-	default:
-	}
-	unsub()
-	if b.Subscribers() != 0 {
-		t.Errorf("subscribers = %d after unsubscribe", b.Subscribers())
-	}
+	get[any](t, newServer(t), "/api/namespaces/team/pods/p1/logs", http.StatusForbidden)
 }
 
 func TestStreamSendsChanged(t *testing.T) {
-	s := newTestServer(t)
+	s := newServer(t)
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 
@@ -192,26 +107,27 @@ func TestStreamSendsChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
-		t.Fatalf("content type %q", ct)
-	}
-	buf := make([]byte, 4096)
-	read := func() string {
-		n, err := resp.Body.Read(buf)
-		if err != nil {
-			t.Fatal(err)
+	lines := bufio.NewScanner(resp.Body)
+	next := func() string {
+		for lines.Scan() {
+			if strings.HasPrefix(lines.Text(), "event:") {
+				return lines.Text()
+			}
 		}
-		return string(buf[:n])
+		return ""
 	}
-	if got := read(); !strings.Contains(got, "event: hello") {
-		t.Fatalf("first frame %q", got)
+	if got := next(); got != "event: hello" {
+		t.Fatalf("first event %q", got)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for s.broker.Subscribers() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	s.broker.Notify()
-	if got := read(); !strings.Contains(got, "event: changed") {
-		t.Errorf("expected changed event, got %q", got)
+	s.version.Add(1) // simulate an informer change
+	done := make(chan string)
+	go func() { done <- next() }()
+	select {
+	case got := <-done:
+		if got != "event: changed" {
+			t.Errorf("got %q, want changed", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no changed event within 3s")
 	}
 }

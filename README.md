@@ -28,7 +28,7 @@ make demo     # optional: demo workloads (healthy, crash-looping, completed, uns
 make url      # prints http://<load-balancer-ip> (allow ~1–2 min for DigitalOcean to provision it)
 ```
 
-The image `docker.io/pedraamy/clusterview-operator:v0.1.0` is public and built for `linux/amd64` and `linux/arm64`, so you don't need to build anything to deploy.
+The image `docker.io/pedraamy/clusterview-operator:v0.2.0` is public and built for `linux/amd64` and `linux/arm64`, so you don't need to build anything to deploy.
 
 **Without a LoadBalancer** (kind, minikube, or if you'd rather not expose it):
 
@@ -76,7 +76,7 @@ make deploy      IMG=docker.io/<you>/clusterview-operator:dev
 | Flag | Default | |
 |---|---|---|
 | `--ui-bind-address` | `:8090` | Web UI and JSON API |
-| `--health-probe-bind-address` | `:8081` | `/healthz`, `/readyz` |
+| `--health-probe-bind-address` | `:8081` | `/healthz` (liveness; readiness is probed on the UI port, which opens only after the cache syncs) |
 | `--metrics-bind-address` | `:8080` | Prometheus metrics from controller-runtime (`0` disables) |
 | `--leader-elect` | `true` | Only the leader reconciles; every replica serves the UI |
 | `--enable-pod-logs` | `true` | Turn off to stop serving logs (you can then drop `pods/log` from RBAC) |
@@ -97,7 +97,7 @@ make deploy      IMG=docker.io/<you>/clusterview-operator:dev
         │                │  │ ClusterView reconciler  │        │ HTTP server            │    │
         │                │  │ (leader only)           │        │ (all replicas)         │    │
         │                │  │  Node/Pod → map → all   │        │  /api/state  ◀─ cache  │    │
-        │   status       │  │  affected ClusterViews  │        │  /api/stream ◀─ broker │◀── browser
+        │   status       │  │  affected ClusterViews  │        │  /api/stream ◀─ counter│◀── browser
         └──update────────┼──│  clusterstate.Build()   │        │  /api/…/events ─┐      │    │
         │                │  │  diff → throttle → write│        │  /api/…/logs ───┤      │    │
         │                │  └─────────────────────────┘        └─────────────────┼──────┘    │
@@ -112,7 +112,7 @@ make deploy      IMG=docker.io/<you>/clusterview-operator:dev
 api/v1alpha1/            ClusterView types + kubebuilder markers (CRD schema, printer columns, defaults)
 internal/clusterstate/   Pure aggregation: []Node + []Pod + filter → Snapshot. No I/O; shared by status and API
 internal/controller/     Reconciler, watches, predicates, event fan-out, status/conditions
-internal/server/         HTTP API, SSE broker, events, log streaming; runs as a manager Runnable
+internal/server/         HTTP API, SSE stream, events, log streaming; runs as a manager Runnable
 web/static/              index.html, app.js, style.css (embedded via go:embed in web/embed.go)
 cmd/main.go              Wires the manager, controller, server, probes
 config/                  crd/ rbac/ manager/ default/ samples/ demo/ (kustomize)
@@ -134,7 +134,7 @@ config/                  crd/ rbac/ manager/ default/ samples/ demo/ (kustomize)
 
 ### How the UI stays live
 
-The HTTP server registers event handlers on the same shared informers. Every change calls `Broker.Notify()`, which does a non-blocking send into each subscriber's 1-slot channel. A burst of 500 pod updates therefore becomes one pending signal per client, and a slow browser can never block an informer. `/api/stream` (Server-Sent Events) forwards at most one `changed` event per second, plus heartbeats so load-balancer idle timeouts don't cut the connection. The browser then re-fetches `/api/state`. If SSE is blocked, the UI falls back to polling every 10s.
+The HTTP server registers event handlers on the same shared informers. Every Node, Pod or ClusterView change increments an atomic version counter, which is cheap and can never block an informer. Each `/api/stream` (Server-Sent Events) connection checks that counter once a second and sends `changed` if it moved, so a burst of 500 pod updates becomes one message. It also sends heartbeats so load-balancer idle timeouts don't cut the connection. The browser then re-fetches `/api/state`. If SSE is blocked, the UI falls back to polling every 10s.
 
 ## Design decisions and tradeoffs
 
@@ -146,10 +146,10 @@ The HTTP server registers event handlers on the same shared informers. Every cha
 | **Status write throttled by `refreshInterval`** | Avoids write storms during rollouts while still converging within one interval. | `kubectl get cv` can lag reality by up to `refreshInterval`. The live UI does not lag. |
 | **`Status().Update()` instead of a merge patch** | Counters are required in the CRD schema. A JSON merge patch leaves out fields that are zero in both the old and new object, which the apiserver rejects. The envtest suite caught this. Update always sends the full status, and `resourceVersion` gives optimistic locking. | Occasional conflicts when the cache is stale; handled as a quiet requeue. |
 | **Cluster-scoped CRD** | A ClusterView describes the whole cluster: nodes are cluster-scoped, and it may span namespaces. | Creating one requires cluster-level RBAC, which is appropriate here. |
-| **Namespace filter applies to pods, not nodes or `requested`** | Nodes are cluster-wide. A node's *requested* CPU and memory include every pod on it, because hiding other teams' pods shouldn't make a full node look empty. | Documented in the UI's Resources tab. |
+| **Namespace filter applies to pods, not nodes or `requested`** | Nodes are cluster-wide. A node's *requested* CPU and memory include every pod on it, because hiding other teams' pods shouldn't make a full node look empty. | Documented in the node drawer's Details tab. |
 | **2 replicas, leader election, UI on every replica** | The server's `NeedLeaderElection()` returns `false`. The standby replica serves traffic from its own warm cache and takes over reconciling within seconds if the leader dies. `LeaderElectionReleaseOnCancel` makes rolling updates hand off quickly. | Two caches' worth of memory and watches. |
 | **SSE "invalidate" signal instead of pushing state** | Simple, stateless per client, works through every proxy, and the client always renders a consistent full snapshot. | One extra GET per change (at most 1/s per client). For huge clusters you'd push per-view diffs. |
-| **Vanilla JS, no framework** | No toolchain, a single binary, easy to review. DOM is built with `createElement` and `textContent`, never `innerHTML`, so pod names, labels and event messages can't inject markup. | More verbose than React for the drawer and tabs. |
+| **Vanilla JS, no framework** | No toolchain, a single binary, easy to review. DOM is built with `createElement` and `textContent`, never `innerHTML`, so pod names and event messages can't inject markup. | More verbose than React for the drawer and tabs. |
 | **kustomize instead of Helm** | Needs nothing beyond `kubectl`; the manifests are plain and reviewable. | No templated values; the image is overridden through `IMG=` in the Makefile. |
 | **Requests computed with `k8s.io/component-helpers/resource.PodRequests`** | Same effective-request maths as the scheduler: init containers, sidecars, pod overhead, pod-level resources. | Requested values, not live usage. Usage would need metrics-server, which isn't guaranteed to exist. |
 
@@ -180,13 +180,13 @@ The task asks for a reachable frontend, so the Service is a public LoadBalancer 
 | Endpoint | Returns |
 |---|---|
 | `GET /api/views` | All ClusterViews: name, namespaces, refresh interval and status |
-| `GET /api/state?view=<name>` | Full snapshot filtered by that view's namespaces (defaults to the first view, or all namespaces when none exist): summary, every node (conditions, taints, labels, capacity, allocatable, requested, pods by phase, pods) and unscheduled pods |
+| `GET /api/state?view=<name>` | Full snapshot filtered by that view's namespaces (defaults to the first view, or all namespaces when none exist): summary, every node (conditions, capacity, allocatable, requested, pods by phase, pods with phase, status and restarts) and unscheduled pods |
 | `GET /api/stream` | `text/event-stream`: `hello` on connect, then `changed` (≤1/s) whenever a Node, Pod or ClusterView changes |
-| `GET /api/nodes/{name}/events` | Events for a node, newest first (max 100) |
+| `GET /api/nodes/{name}/events` | Events for a node, newest first |
 | `GET /api/namespaces/{ns}/pods/{name}/events` | Events for a pod |
-| `GET /api/namespaces/{ns}/pods/{name}/logs` | `text/plain` logs. Query: `container`, `tailLines` (default 500, max 5000), `previous=true`, `follow=true` (streams). Non-follow responses are capped at 2 MiB. |
+| `GET /api/namespaces/{ns}/pods/{name}/logs` | `text/plain` logs. Query: `container`, `tailLines` (default 500, max 5000), `previous=true`, `follow=true` (streams). |
 
-Errors are JSON: `{"error": "..."}`, with 404 for unknown nodes, pods or views, 400 for a bad container or `tailLines`, and 403 when logs are disabled.
+Errors are JSON: `{"error": "..."}`, with 404 for an unknown view, 403 when logs are disabled, and the API server's own status code for log errors (for example, pod not found).
 
 ```bash
 curl -s http://<ip>/api/state?view=demo | jq '.summary'
@@ -197,12 +197,12 @@ curl -sN "http://<ip>/api/namespaces/demo/pods/<pod>/logs?follow=true"
 
 ```
 make test
-ok  internal/clusterstate   coverage: 94.4%   aggregation rules, filtering, kubectl-style status, roles/taints
-ok  internal/controller     coverage: 86.0%   reconcile with fake client + fake clock: summary, no-op writes,
-                                              throttling, spec-change bypass, condition timestamps, fan-out,
+ok  internal/clusterstate   coverage: 97.6%   aggregation rules, namespace filtering, kubectl-style status
+ok  internal/controller     coverage: 86.8%   reconcile with fake client + fake clock: summary, filtering,
+                                              no-op writes, throttling, spec-change bypass, fan-out,
                                               predicates; plus envtest (real apiserver)
-ok  internal/server         coverage: 54.4%   handlers on a fake client, view selection, 404s, events,
-                                              SSE framing, broker coalescing
+ok  internal/server         coverage: 55.0%   handlers on a fake client: view selection, 404, events,
+                                              logs disabled, SSE "changed" delivery
 ```
 
 The **envtest** suite (`internal/controller/envtest_test.go`) starts a real kube-apiserver and etcd, installs the generated CRD and runs the real manager. It then checks the following against the real API:

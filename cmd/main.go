@@ -1,5 +1,5 @@
-// Command manager runs the ClusterView operator: the reconciler plus the
-// HTTP API / web UI, both backed by one shared informer cache.
+// Command manager runs the ClusterView operator: the reconciler plus the web
+// UI/API, both reading from one shared informer cache.
 package main
 
 import (
@@ -7,7 +7,6 @@ import (
 	"os"
 
 	"k8s.io/apimachinery/pkg/runtime"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -23,85 +22,58 @@ import (
 )
 
 func main() {
-	var (
-		metricsAddr string
-		probeAddr   string
-		uiAddr      string
-		leaderElect bool
-		enableLogs  bool
-	)
-	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address for the Prometheus metrics endpoint (\"0\" disables it).")
-	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address for the /healthz and /readyz probes.")
-	flag.StringVar(&uiAddr, "ui-bind-address", ":8090", "Address for the web UI and JSON API.")
-	flag.BoolVar(&leaderElect, "leader-elect", true, "Use leader election so only one replica reconciles at a time.")
-	flag.BoolVar(&enableLogs, "enable-pod-logs", true, "Serve pod logs through the API (requires pods/log RBAC).")
+	uiAddr := flag.String("ui-bind-address", ":8090", "Address for the web UI and JSON API.")
+	probeAddr := flag.String("health-probe-bind-address", ":8081", "Address for /healthz.")
+	metricsAddr := flag.String("metrics-bind-address", ":8080", "Address for Prometheus metrics (\"0\" disables).")
+	leaderElect := flag.Bool("leader-elect", true, "Only one replica reconciles at a time.")
+	enableLogs := flag.Bool("enable-pod-logs", true, "Serve pod logs through the API.")
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
-
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
-	log := ctrl.Log.WithName("setup")
 
 	scheme := runtime.NewScheme()
-	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-	utilruntime.Must(cvv1.AddToScheme(scheme))
+	must(clientgoscheme.AddToScheme(scheme), "registering core types")
+	must(cvv1.AddToScheme(scheme), "registering ClusterView")
 
 	cfg := ctrl.GetConfigOrDie()
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                        scheme,
-		Metrics:                       metricsserver.Options{BindAddress: metricsAddr},
-		HealthProbeBindAddress:        probeAddr,
-		LeaderElection:                leaderElect,
+		Metrics:                       metricsserver.Options{BindAddress: *metricsAddr},
+		HealthProbeBindAddress:        *probeAddr,
+		LeaderElection:                *leaderElect,
 		LeaderElectionID:              "clusterview-operator.observability.aranya.tech",
 		LeaderElectionReleaseOnCancel: true,
-		Cache: cache.Options{
-			// managedFields are never read and roughly double the memory
-			// footprint of cached Pods.
-			DefaultTransform: cache.TransformStripManagedFields(),
-		},
+		// managedFields are never read and roughly double cached Pod size.
+		Cache: cache.Options{DefaultTransform: cache.TransformStripManagedFields()},
 	})
-	if err != nil {
-		log.Error(err, "unable to create manager")
-		os.Exit(1)
-	}
+	must(err, "creating manager")
 
-	if err := (&controller.ClusterViewReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
-		log.Error(err, "unable to set up controller")
-		os.Exit(1)
-	}
+	must((&controller.ClusterViewReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr), "setting up controller")
 
 	clientset, err := kubernetes.NewForConfig(cfg)
-	if err != nil {
-		log.Error(err, "unable to create clientset")
-		os.Exit(1)
-	}
-	ui := server.New(server.Options{
-		Addr:       uiAddr,
-		Reader:     mgr.GetCache(),
+	must(err, "creating clientset")
+	must(mgr.Add(&server.Server{
+		Addr:       *uiAddr,
+		Reader:     mgr.GetCache(), // same informer cache as the controller
 		Informers:  mgr.GetCache(),
 		APIReader:  mgr.GetAPIReader(),
 		Clientset:  clientset,
-		EnableLogs: enableLogs,
+		EnableLogs: *enableLogs,
 		Static:     web.Static(),
 		Log:        ctrl.Log.WithName("ui"),
-	})
-	if err := mgr.Add(ui); err != nil {
-		log.Error(err, "unable to add UI server")
-		os.Exit(1)
-	}
+	}), "adding UI server")
 
-	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
-		log.Error(err, "unable to set up health check")
-		os.Exit(1)
-	}
-	if err := mgr.AddReadyzCheck("ui", ui.ReadyCheck); err != nil {
-		log.Error(err, "unable to set up ready check")
-		os.Exit(1)
-	}
+	// Readiness is probed on the UI port (it only opens after the cache syncs).
+	must(mgr.AddHealthzCheck("ping", healthz.Ping), "adding health check")
 
-	log.Info("starting manager", "ui", uiAddr, "leaderElection", leaderElect)
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		log.Error(err, "manager exited with error")
+	ctrl.Log.Info("starting manager", "ui", *uiAddr, "leaderElection", *leaderElect)
+	must(mgr.Start(ctrl.SetupSignalHandler()), "running manager")
+}
+
+func must(err error, what string) {
+	if err != nil {
+		ctrl.Log.Error(err, what)
 		os.Exit(1)
 	}
 }

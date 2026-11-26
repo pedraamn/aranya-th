@@ -1,4 +1,4 @@
-DEFAULT_IMG := docker.io/pedraamy/clusterview-operator:v0.1.0
+DEFAULT_IMG := docker.io/pedraamy/clusterview-operator:v0.2.0
 IMG ?= $(DEFAULT_IMG)
 PLATFORMS ?= linux/amd64,linux/arm64
 NAMESPACE ?= clusterview-system
